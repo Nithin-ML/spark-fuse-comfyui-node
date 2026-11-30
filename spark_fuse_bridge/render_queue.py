@@ -24,7 +24,7 @@ import time
 import traceback
 import uuid
 
-from spark_fuse.errors import NoWarmPoolCapacityError
+from spark_fuse.errors import NoWarmPoolCapacityError, SessionConflictError, SessionNotFoundError
 from spark_fuse.models import LogEvent
 
 from . import jobs, output_download, queue_outputs
@@ -418,10 +418,21 @@ def _release_instance(client, qid: str, handle: str, stuck_job_id: str | None) -
     try:
         client.release_instance(handle)
         _append(qid, "[queue] instance released")
+    except (SessionConflictError, SessionNotFoundError):
+        # Halo Hues: 409 means Spark Fuse already released it (or is about to,
+        # after the job's idle hold). Not a queue failure: finished workflows
+        # used to show "Queue: failed" because of this.
+        _append(qid, "[queue] instance already released by Spark Fuse")
     except Exception as exc:  # noqa: BLE001
         _append(qid, f"[queue] release failed: {exc}")
-        _set(qid, status="failed",
-             error=f"instance {handle} may still be running; release failed: {exc}")
+        if stuck_job_id:
+            _set(qid, status="failed",
+                 error=f"instance {handle} may still be running; release failed: {exc}")
+        else:
+            # Halo Hues: every job here already finished, so Spark Fuse stops the
+            # instance itself after its idle hold. Don't turn a finished queue red.
+            _append(qid, f"[queue] note: Spark Fuse will stop instance {handle} on its "
+                         "own after the idle hold; your results are not affected")
 
 
 def _run_queue(qid: str, items: list[dict], instance_type: str | None, settings: dict) -> None:
@@ -566,6 +577,13 @@ def _run_queue(qid: str, items: list[dict], instance_type: str | None, settings:
             # any further (unrelated) lines.
             time.sleep(_TERMINAL_GRACE_SECONDS)
             _set_active_job(qid, None)
+            # Halo Hues: always say how the job ended. Without this, a job that
+            # died before ComfyUI started showed only "done" + failed items.
+            end = f"status {job.status}, exit code {job.exit_code}"
+            if job.error_code or job.error_message:
+                end += f", {job.error_code or ''} {job.error_message or ''}".rstrip()
+            _append(qid, f"[queue] batch {batch_index + 1}/{len(batches)}: Spark Fuse "
+                         f"job {job_id} ended: {end}")
 
             if job.exit_code == 2:
                 reason = ("internal error: Spark Fuse rejected this batch's manifest "
@@ -649,3 +667,21 @@ def _run_queue(qid: str, items: list[dict], instance_type: str | None, settings:
         if handle:
             _release_instance(client, qid, handle, stuck_job_id)
         jobs._close(client)
+        _reconcile_final_status(qid)
+
+
+def _reconcile_final_status(qid: str) -> None:
+    """Halo Hues: the queue's label must match its workflows. If every
+    workflow succeeded, the queue succeeded, whatever housekeeping step
+    (status check, release, output listing) complained afterwards. The
+    complaint stays in the log as a note."""
+    with _LOCK:
+        state = _QUEUES.get(qid) or {}
+        items = state.get("items") or []
+        status, error = state.get("status"), state.get("error")
+    if status != "failed" or not items:
+        return
+    if all(it.get("status") == "succeeded" for it in items):
+        _append(qid, f"[queue] note: all workflows succeeded; ignoring a later "
+                     f"housekeeping error ({error or 'no details'})")
+        _set(qid, status="succeeded", error=None)
