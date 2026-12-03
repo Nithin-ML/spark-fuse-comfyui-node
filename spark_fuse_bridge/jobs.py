@@ -168,7 +168,7 @@ def _collect_input_files(workflow: dict, input_dir: Path) -> list[_StagedFile]:
     return result
 
 
-def _stage_input_files(workflow: dict, staging_dir: Path) -> None:
+def _stage_input_files(workflow: dict, staging_dir: Path, skip=frozenset()) -> None:
     """Copy each planned input file into staging_dir, mirroring its relative path.
 
     Warns and skips files that do not exist locally; never raises. Calls
@@ -178,6 +178,8 @@ def _stage_input_files(workflow: dict, staging_dir: Path) -> None:
     planned = _collect_input_files(workflow, Path(folder_paths.get_input_directory()))
     staged = 0
     for sf in planned:
+        if sf.dest_rel in skip:  # Halo Hues: fetched from the input library
+            continue
         if not sf.src.exists():
             _log.warning(
                 "node %s (%s) field %r: %r not found locally; skipping",
@@ -195,7 +197,8 @@ def _stage_input_files(workflow: dict, staging_dir: Path) -> None:
     _log.info("staged %d input file(s)", staged)
 
 
-def _stage_chunk_input_files(entries: list[dict], staging_dir: Path, log=None) -> None:
+def _stage_chunk_input_files(entries: list[dict], staging_dir: Path, log=None,
+                             skip=frozenset()) -> None:
     """Merge every entry's referenced input files into one staging pass for a
     queue chunk's single shared /input mount.
 
@@ -235,6 +238,8 @@ def _stage_chunk_input_files(entries: list[dict], staging_dir: Path, log=None) -
 
     staged = 0
     for sf in planned.values():
+        if sf.dest_rel in skip:  # Halo Hues: fetched from the input library
+            continue
         if not sf.src.exists():
             _log.warning(
                 "node %s (%s) field %r: %r not found locally; skipping",
@@ -248,6 +253,139 @@ def _stage_chunk_input_files(entries: list[dict], staging_dir: Path, log=None) -
     _log.info("staged %d input file(s) for %d-workflow batch", staged, len(entries))
 
 
+# ------------------------------------------------------------------
+# Halo Hues: ShareSync input library for large input files
+# ------------------------------------------------------------------
+# Big inputs (source videos) no longer travel in the per-job upload, which has
+# to finish within 5 minutes of submit and restarts from zero on any stall.
+# Before submitting, the bridge puts each input of at least LIBRARY_MIN_BYTES
+# into the ShareSync model library under <assets path>/inputs/ (skipped when a
+# file with the same name and size is already there), then lists it in
+# /input/spark_fuse_library_inputs.json. The runner copies it from
+# /assets/inputs/ into ComfyUI's input folder. Needs a runner image that has
+# fetch_library_inputs() (spark-fuse-comfyui, Dec 2026 or later).
+LIBRARY_FOLDER = "inputs"
+LIBRARY_LIST_NAME = "spark_fuse_library_inputs.json"
+DEFAULT_LIBRARY_MIN_MB = 50
+_LIBRARY_UPLOAD_ATTEMPTS = 3
+_INPUT_PUSH_ATTEMPTS = 3
+
+
+def _library_min_bytes(settings: dict) -> int | None:
+    """Inputs at least this big go through the library. Hidden setting
+    'library_min_mb' (hand-edited, like queue_chunk_size); 0 turns it off."""
+    raw = settings.get("library_min_mb", DEFAULT_LIBRARY_MIN_MB)
+    try:
+        mb = float(raw)
+    except (TypeError, ValueError):
+        mb = DEFAULT_LIBRARY_MIN_MB
+    return None if mb <= 0 else int(mb * 1024 * 1024)
+
+
+def _planned_local_inputs(workflows: list[dict]) -> list[_StagedFile]:
+    """Every input file these workflows reference that exists locally, deduped."""
+    import folder_paths  # ComfyUI-provided; available at runtime
+    input_dir = Path(folder_paths.get_input_directory())
+    planned: dict[str, _StagedFile] = {}
+    for wf in workflows:
+        for sf in _collect_input_files(wf, input_dir):
+            if sf.src.is_file():
+                planned.setdefault(sf.dest_rel, sf)
+    return list(planned.values())
+
+
+def _sync_library_inputs(client, workflows: list[dict], settings: dict, log=None) -> list[dict]:
+    """Put each large input of *workflows* into the ShareSync input library.
+    Returns [{"name", "size"}] for the runner. Raises RuntimeError when a file
+    cannot be uploaded after retries (the per-job upload would fail too)."""
+    if log is None:
+        log = lambda _m: None  # noqa: E731
+    threshold = _library_min_bytes(settings)
+    if threshold is None:
+        return []
+    big = [sf for sf in _planned_local_inputs(workflows) if sf.src.stat().st_size >= threshold]
+    if not big:
+        return []
+    assets_path = (settings.get("assets_share_sync_path") or "").rstrip("/")
+    base = client.sharesync_dav_base(settings.get("assets_share_sync_space_name") or None)
+    library: list[dict] = []
+    for sf in big:
+        size = sf.src.stat().st_size
+        remote_rel = f"{assets_path}/{LIBRARY_FOLDER}/{sf.dest_rel}"
+        mib = size / 2**20
+        try:
+            entry = client.sharesync_stat(base, remote_rel)
+        except Exception as exc:  # noqa: BLE001 - treat as not there; the upload decides
+            _log.warning("library check for %s failed: %s", remote_rel, exc)
+            entry = None
+        if entry is not None and entry.content_length == size:
+            log(f"[bridge] input {sf.dest_rel} ({mib:,.0f} MiB) is already in the "
+                f"ShareSync input library; not uploading it again")
+        else:
+            _upload_library_file(client, base, sf, remote_rel, size, log)
+        library.append({"name": sf.dest_rel, "size": size})
+    return library
+
+
+def _upload_library_file(client, base: str, sf: _StagedFile, remote_rel: str,
+                         size: int, log) -> None:
+    mib = size / 2**20
+    for attempt in range(1, _LIBRARY_UPLOAD_ATTEMPTS + 1):
+        log(f"[bridge] uploading input {sf.dest_rel} ({mib:,.0f} MiB) to the ShareSync "
+            f"input library (attempt {attempt}/{_LIBRARY_UPLOAD_ATTEMPTS})")
+        started = time.time()
+        marks = {"next": 25}
+
+        def progress(sent, total, _marks=marks, _started=started):
+            if total and sent * 100 >= _marks["next"] * total and sent < total:
+                rate = sent / 2**20 / max(time.time() - _started, 0.001)
+                log(f"[bridge]   {sf.dest_rel}: {sent * 100 // total}% ({rate:,.1f} MiB/s)")
+                _marks["next"] = (sent * 100 // total // 25 + 1) * 25
+
+        try:
+            client.upload_file(sf.src, base, remote_rel, progress=progress, max_bytes=None)
+            secs = time.time() - started
+            log(f"[bridge] input {sf.dest_rel} uploaded in {secs:,.0f}s "
+                f"({mib / max(secs, 0.001):,.1f} MiB/s)")
+            return
+        except Exception as exc:  # noqa: BLE001
+            if attempt >= _LIBRARY_UPLOAD_ATTEMPTS:
+                raise RuntimeError(
+                    f"could not upload input {sf.dest_rel} ({mib:,.0f} MiB) to the ShareSync "
+                    f"input library after {attempt} attempts: {exc}. Check this PC's "
+                    "connection, or make the file smaller (H.264 or ProRes 422 LT)."
+                ) from exc
+            log(f"[bridge] upload of {sf.dest_rel} failed ({exc}); retrying")
+            time.sleep(15 * attempt)
+
+
+def _push_input(client, staging_dir: Path, upload_url: str, log=None) -> None:
+    """client.upload_input with a 10-minute stall limit and retries. The stock
+    call uses the client's 30-second timeout, so one slow moment on the PC's
+    connection failed the submit ('The write operation timed out')."""
+    import httpx
+    from spark_fuse.sharesync import upload_directory
+    if log is None:
+        log = lambda _m: None  # noqa: E731
+    timeout = httpx.Timeout(connect=30.0, write=600.0, read=600.0, pool=30.0)
+    with httpx.Client(timeout=timeout) as http:
+        for attempt in range(1, _INPUT_PUSH_ATTEMPTS + 1):
+            try:
+                upload_directory(staging_dir, upload_url, client._ensure_token(), client=http)
+                return
+            except (httpx.TransportError, OSError) as exc:
+                if attempt >= _INPUT_PUSH_ATTEMPTS:
+                    raise
+                log(f"[bridge] input upload attempt {attempt} failed ({exc}); retrying")
+                time.sleep(10 * attempt)
+
+
+def _write_library_list(staging_dir: Path, library: list[dict]) -> None:
+    if library:
+        (staging_dir / LIBRARY_LIST_NAME).write_text(
+            json.dumps({"files": library}), encoding="utf-8")
+
+
 def _submit_job(client, api_prompt: dict, *, instance_type, settings, batch_count,
                 instance_handle: str | None = None):
     """Submit one workflow job and stage its workflow.json; return CreateJobResponse.
@@ -257,6 +395,10 @@ def _submit_job(client, api_prompt: dict, *, instance_type, settings, batch_coun
     image affinity steers placement. Pass instance_handle to route the job onto a
     prepared warm session (§13).
     """
+    # Large inputs go to the ShareSync input library first, before submit
+    # starts the 5-minute upload window.
+    library = _sync_library_inputs(client, [api_prompt], settings,
+                                   log=lambda m: _log.info("%s", m))
     resp = client.submit(
         image=settings["image"],
         command=settings["command"],
@@ -274,8 +416,9 @@ def _submit_job(client, api_prompt: dict, *, instance_type, settings, batch_coun
     # Stage the workflow as /input/workflow.json via the one-shot upload URL.
     tmp = Path(tempfile.mkdtemp(prefix="spark-fuse-wf-"))
     (tmp / "workflow.json").write_text(json.dumps(api_prompt), encoding="utf-8")
-    _stage_input_files(api_prompt, tmp)
-    client.upload_input(tmp, resp.input.upload_url)
+    _stage_input_files(api_prompt, tmp, skip={i["name"] for i in library})
+    _write_library_list(tmp, library)
+    _push_input(client, tmp, resp.input.upload_url)
     return resp
 
 
@@ -291,6 +434,8 @@ def _submit_chunk_job(client, entries: list[dict], *, instance_type, settings,
     entries: [{"workflow": api-format graph, "batch_count": int}, ...], already
     normalised (jobs._normalize_model_paths applied) by the caller.
     """
+    library = _sync_library_inputs(client, [e["workflow"] for e in entries], settings,
+                                   log=log)
     resp = client.submit(
         image=settings["image"],
         command=settings["command"],
@@ -310,8 +455,9 @@ def _submit_chunk_job(client, entries: list[dict], *, instance_type, settings,
     ]}
     tmp = Path(tempfile.mkdtemp(prefix="spark-fuse-chunk-"))
     (tmp / "spark_fuse_job.json").write_text(json.dumps(manifest), encoding="utf-8")
-    _stage_chunk_input_files(entries, tmp, log=log)
-    client.upload_input(tmp, resp.input.upload_url)
+    _stage_chunk_input_files(entries, tmp, log=log, skip={i["name"] for i in library})
+    _write_library_list(tmp, library)
+    _push_input(client, tmp, resp.input.upload_url, log=log)
     return resp
 
 
