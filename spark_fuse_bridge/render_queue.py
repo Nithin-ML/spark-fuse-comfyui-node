@@ -39,7 +39,12 @@ _MAX_LINES = 600
 # keeping billing exposure low on a crash or hard kill.
 _HOLD_SECONDS = 600
 _READY_TIMEOUT = 900   # max seconds to wait for the instance to report ready
-_JOB_TIMEOUT = 7200    # per-batch safety ceiling
+# Halo Hues: was 7200 (2 h). Long MiniMax batches (60 steps at ~150 s/step)
+# run past 2 h, and the panel then gave up and, on a warm session, cancelled a
+# healthy job. Spark Fuse's containerInactivitySeconds (30 min of no output,
+# CPU or GPU activity) already stops a wedged job, so this is only a last
+# resort for a lost job.
+_JOB_TIMEOUT = 86400   # per-batch safety ceiling (24 h)
 _STATUS_WAIT = 900     # keep retrying a failing job-status check this long
 _STREAM_RECONNECTS = 30  # live-log reconnects per batch
 _AFFINITY_RETRIES = 3  # attempts on NoWarmPoolCapacityError before fallback/abort
